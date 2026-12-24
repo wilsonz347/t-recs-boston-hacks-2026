@@ -2,30 +2,30 @@ import asyncio
 
 from fastapi.testclient import TestClient
 
-import app.main as m
+from app import config, gemini, main
 
 FACTS = {"id": "v1", "name": "Cheers", "rating": 4.4, "walk_min": 13, "price": "$$", "nearby_events": None}
 
 
 def test_grounded_accepts_numbers_from_the_facts():
-    assert m.grounded("Cheers is a 13-minute walk with a 4.4 rating.", FACTS)
-    assert m.grounded("A classic pub that's an easy stroll away.", FACTS)
+    assert gemini.grounded("Cheers is a 13-minute walk with a 4.4 rating.", FACTS)
+    assert gemini.grounded("A classic pub that's an easy stroll away.", FACTS)
 
 
 def test_grounded_rejects_invented_numbers_and_bad_text():
-    assert not m.grounded("Open until 2am with a 4.9 rating.", FACTS)
-    assert not m.grounded("Nearly 4,000 reviews.", {**FACTS, "review_count": 3949})
-    assert m.grounded("A 13 minute walk with a 4.40 rating and 3,949 reviews.", {**FACTS, "review_count": 3949})
-    assert not m.grounded("", FACTS) and not m.grounded("x" * 221, FACTS) and not m.grounded(None, FACTS)
+    assert not gemini.grounded("Open until 2am with a 4.9 rating.", FACTS)
+    assert not gemini.grounded("Nearly 4,000 reviews.", {**FACTS, "review_count": 3949})
+    assert gemini.grounded("A 13 minute walk with a 4.40 rating and 3,949 reviews.", {**FACTS, "review_count": 3949})
+    assert not gemini.grounded("", FACTS) and not gemini.grounded("x" * 221, FACTS) and not gemini.grounded(None, FACTS)
 
 
 def explain(monkeypatch, text):
     async def fake_request_json(*args, **kwargs):
         return None if text is None else {"candidates": [{"content": {"parts": [{"text": text}]}}]}
-    monkeypatch.setattr(m, "DEMO", False)
+    monkeypatch.setattr(config, "DEMO", False)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(m, "request_json", fake_request_json)
-    return asyncio.run(m.gemini_explanation(FACTS))
+    monkeypatch.setattr(gemini, "request_json", fake_request_json)
+    return asyncio.run(gemini.gemini_explanation(FACTS))
 
 
 def test_returns_grounded_line(monkeypatch):
@@ -38,8 +38,8 @@ def test_rejects_ungrounded_or_failed_replies(monkeypatch):
 
 
 def test_endpoint_validates_client_facts(monkeypatch):
-    monkeypatch.setattr(m, "DEMO", True)
-    client = TestClient(m.app)
+    monkeypatch.setattr(config, "DEMO", True)
+    client = TestClient(main.app)
     ok = client.post("/api/explain", json={"id": "v1", "name": "Cheers", "rating": 4.4, "walk_min": 13})
     assert ok.status_code == 200 and ok.json()["source"] == "unavailable" and ok.json()["explanation"] is None
     assert client.post("/api/explain", json={"id": "v1", "name": "x" * 500}).status_code == 422

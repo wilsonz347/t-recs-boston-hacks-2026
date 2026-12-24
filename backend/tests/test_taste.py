@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-import app.main as m
+from app import config, main, places, ratelimit, scoring
 from app.tiktok import (
     extract_place_mentions_from_videos,
     extract_tags_from_videos,
@@ -24,7 +24,7 @@ def test_normalize_tag_token_maps_keywords():
 
 
 def test_normalize_place_categories_prefers_cuisine():
-    cats = m.normalize_place_categories(
+    cats = places.normalize_place_categories(
         ["restaurant", "food", "point_of_interest", "establishment", "seafood_restaurant"],
         primary_type="seafood_restaurant",
     )
@@ -32,11 +32,11 @@ def test_normalize_place_categories_prefers_cuisine():
     assert "restaurant" in cats
     assert "food" not in cats
     assert "point_of_interest" not in cats
-    assert m.normalize_place_categories(["italian_restaurant", "restaurant"])[0] == "italian"
-    assert m.matches_category({"categories": ["seafood", "restaurant"]}, "restaurant")
-    assert m.matches_category({"categories": ["seafood"]}, "seafood")
-    assert m.matches_category({"categories": ["seafood"]}, "restaurant")
-    assert not m.matches_category({"categories": ["park"]}, "restaurant")
+    assert places.normalize_place_categories(["italian_restaurant", "restaurant"])[0] == "italian"
+    assert places.matches_category({"categories": ["seafood", "restaurant"]}, "restaurant")
+    assert places.matches_category({"categories": ["seafood"]}, "seafood")
+    assert places.matches_category({"categories": ["seafood"]}, "restaurant")
+    assert not places.matches_category({"categories": ["park"]}, "restaurant")
 
 
 def test_extract_tags_from_videos():
@@ -86,9 +86,9 @@ def test_extract_and_match_place_mentions():
 
 
 def test_taste_score_jaccard_and_missing():
-    missing = m.taste_score(["cafe"], [])
+    missing = scoring.taste_score(["cafe"], [])
     assert missing["missing_reason"] == "no_preference_data"
-    hit = m.taste_score(["cafe", "bakery"], ["cafe", "noodles"])
+    hit = scoring.taste_score(["cafe", "bakery"], ["cafe", "noodles"])
     assert hit["missing_reason"] is None
     assert hit["value"] == pytest.approx(1 / 3)  # intersection cafe; union cafe,bakery,noodles
     assert "cafe" in hit["raw"]["intersection"]
@@ -106,18 +106,18 @@ def test_score_venue_includes_taste_and_rescales_when_missing():
     weather = {"temperature_f": 55, "precipitation_chance_pct": 0}
     reach = {"reach_value": 0.5}
 
-    without = m.score_venue(venue, 4.0, weather, reach, [])
+    without = scoring.score_venue(venue, 4.0, weather, reach, [])
     assert without["components"]["taste"]["weight"] == 0
     assert without["components"]["taste"]["missing_reason"] == "no_preference_data"
     assert sum(c["weight"] for c in without["components"].values()) == pytest.approx(1.0)
 
-    with_tags = m.score_venue(venue, 4.0, weather, reach, ["cafe"])
-    assert with_tags["components"]["taste"]["weight"] == pytest.approx(m.SCORING["weights"]["taste"])
+    with_tags = scoring.score_venue(venue, 4.0, weather, reach, ["cafe"])
+    assert with_tags["components"]["taste"]["weight"] == pytest.approx(config.SCORING["weights"]["taste"])
     assert with_tags["components"]["taste"]["value"] > 0
 
 
 def test_preferences_demo_endpoint():
-    client = TestClient(m.app)
+    client = TestClient(main.app)
     res = client.post("/api/tiktok/demo")
     assert res.status_code == 200
     body = res.json()
@@ -142,7 +142,7 @@ def test_preferences_live_session_stays_connected_without_tags(monkeypatch, tmp_
         return []
 
     monkeypatch.setattr(tiktok, "_fetch_videos", _no_videos)
-    client = TestClient(m.app)
+    client = TestClient(main.app)
     res = client.get("/api/tiktok/preferences", cookies={tiktok.SESSION_COOKIE: "sess-1"})
     assert res.status_code == 200
     body = res.json()
@@ -150,12 +150,12 @@ def test_preferences_live_session_stays_connected_without_tags(monkeypatch, tmp_
     assert body["mode"] == "live"
     assert body["preference_tags"] == ["night_club", "mexican", "seafood"]
     assert body["place_mentions"]
-    assert m.HEALTH["tiktok"]["status"] == "live"
+    assert config.HEALTH["tiktok"]["status"] == "live"
 
 
 def test_query_accepts_preference_tags():
-    m._HITS.clear()  # earlier rate-limit tests can leave the sliding window full
-    client = TestClient(m.app)
+    ratelimit._HITS.clear()  # earlier rate-limit tests can leave the sliding window full
+    client = TestClient(main.app)
     from datetime import datetime, timedelta, timezone
 
     when = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
@@ -180,10 +180,10 @@ def test_query_accepts_preference_tags():
 
 
 def test_cuisine_in_the_name_counts_when_google_only_says_restaurant():
-    assert m.matches_category({"name": "Waku Waku Ramen Chinatown", "categories": ["restaurant"]}, "noodles")
-    assert m.matches_category({"name": "Sugar's Hot Pizza & Subs", "categories": ["restaurant"]}, "pizza")
-    assert m.matches_category({"name": "Avana Sushi 2", "categories": ["restaurant"]}, "sushi")
-    assert not m.matches_category({"name": "Barbara's Kitchen", "categories": ["restaurant"]}, "bar")
-    assert not m.matches_category({"name": "Bistro du Midi", "categories": ["restaurant"]}, "pizza")
-    assert m.matches_category({"name": "Pho Pasteur", "categories": ["restaurant"]}, "noodles")
-    assert not m.matches_category({"name": "Phoenix Landing", "categories": ["bar"]}, "noodles")
+    assert places.matches_category({"name": "Waku Waku Ramen Chinatown", "categories": ["restaurant"]}, "noodles")
+    assert places.matches_category({"name": "Sugar's Hot Pizza & Subs", "categories": ["restaurant"]}, "pizza")
+    assert places.matches_category({"name": "Avana Sushi 2", "categories": ["restaurant"]}, "sushi")
+    assert not places.matches_category({"name": "Barbara's Kitchen", "categories": ["restaurant"]}, "bar")
+    assert not places.matches_category({"name": "Bistro du Midi", "categories": ["restaurant"]}, "pizza")
+    assert places.matches_category({"name": "Pho Pasteur", "categories": ["restaurant"]}, "noodles")
+    assert not places.matches_category({"name": "Phoenix Landing", "categories": ["bar"]}, "noodles")

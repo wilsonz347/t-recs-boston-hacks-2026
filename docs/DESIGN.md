@@ -1,6 +1,6 @@
 # Design choices and ranking
 
-How T-Recs (Boundless Boston Navigator) decides what to show, why it is built the way it is, and exactly how places are ranked. Numbers here come from `scoring/weights.yaml` and `backend/app/main.py`; if they disagree, the code wins and this file should be updated.
+How T-Recs (Boundless Boston Navigator) decides what to show, why it is built the way it is, and exactly how places are ranked. Numbers here come from `scoring/weights.yaml` and `backend/app/` (mainly `scoring.py` and `mbta.py`); if they disagree, the code wins and this file should be updated.
 
 ## The problem we chose
 
@@ -172,7 +172,7 @@ Cards add, next to "Last train back 12:47 AM", a line like **"ran 3 min late on 
 | To change | Edit |
 |---|---|
 | Component weights and thresholds | `scoring/weights.yaml` |
-| Scoring formulas | `score_venue`, `taste_score` in `backend/app/main.py` |
-| Reachability rules | `assess_mbta_round_trip`, `reach_for` in `backend/app/main.py` |
+| Scoring formulas | `score_venue`, `taste_score` in `backend/app/scoring.py` |
+| Reachability rules | `assess_mbta_round_trip` in `backend/app/mbta.py`, `reach_for` in `backend/app/scoring.py` |
 | Reliability stations, threshold, window | `STATIONS`, `MIN_TRAINS`, `WINDOW_H` in `backend/app/reliability.py` |
 | Card text | `TransitRow` in `src/main.tsx` |

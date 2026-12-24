@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
-from app.main import nws_period_at, score_venue
+from app.weather import nws_period_at
+from app.scoring import score_venue
 
 HOURLY = {"properties": {"periods": [
     {"startTime": "2026-11-21T19:00:00-05:00", "endTime": "2026-11-21T20:00:00-05:00", "temperature": 52, "temperatureUnit": "F",

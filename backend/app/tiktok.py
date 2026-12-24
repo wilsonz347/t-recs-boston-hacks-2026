@@ -508,14 +508,14 @@ def preferences_payload(
 
 
 def _touch_health(status: str, detail: str = "") -> None:
-    """Best-effort update of shared HEALTH without importing app.main (avoids circular import)."""
+    """Best-effort update of shared HEALTH (imported here, not at the top, as before the split)."""
     try:
-        from app import main as app_main
+        from app.config import HEALTH
 
-        app_main.HEALTH["tiktok"].update(
+        HEALTH["tiktok"].update(
             status=status,
             checked_at=_now_iso(),
-            last_success_at=_now_iso() if status in ("live", "demo") else app_main.HEALTH["tiktok"].get("last_success_at"),
+            last_success_at=_now_iso() if status in ("live", "demo") else HEALTH["tiktok"].get("last_success_at"),
             detail=detail,
         )
     except Exception:
