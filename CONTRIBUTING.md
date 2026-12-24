@@ -16,7 +16,7 @@ You give it a place, a time, a budget and how long you'll travel (walking, or wa
       │  boundless-boston-web-5ze8.onrender.com   (React + Vite, Render static site)
       │  /api/*  ──rewrite──▶  boundless-boston-api-5ze8.onrender.com
       ▼
-  ┌───────────────────────── FastAPI backend (backend/app/main.py) ─────────────────────────┐
+  ┌──────────────────────────── FastAPI backend (backend/app/) ─────────────────────────────┐
   │  rate limit (30/min per visitor, 120/min site)  →  search pipeline  →  JSON + sources    │
   │  every outside call goes through request_json: timeout · 1 retry · circuit breaker · cache│
   └──────────────────────────────────────────────────────────────────────────────────────────┘
@@ -48,6 +48,26 @@ You give it a place, a time, a budget and how long you'll travel (walking, or wa
 4. **Reach** (pass or drop): see "How ranking works" below.
 5. **Score**: six parts, weighted (below), including optional taste when preference tags are present.
 6. **Show**: the top 8 by score (ties go to the shorter walk), each with its full breakdown and data sources.
+
+### Where the code lives (`backend/app/`)
+
+| Module | What it holds |
+|---|---|
+| `main.py` | The FastAPI app, startup, and endpoints (thin: each calls one module below) |
+| `pipeline.py` | `make_query`: steps 1-6 above, in order |
+| `models.py` | `QueryInput`, `ExplainInput`: request validation |
+| `gemini.py` | Step 1 (free text → filters, with the keyword fallback) and the "Why this?" line |
+| `places.py` | Steps 2 and 3: Google Places, the OSM backup, opening hours, category matching, ORS walk times, demo fixtures |
+| `mbta.py` | Step 4: nearby stops, schedules, alerts, single-line round trips and one-transfer trips |
+| `scoring.py` | Step 4's eligibility rule (`reach_for`) and step 5 (`score_venue`) |
+| `weather.py`, `sports.py` | Weather and nearby-game signals for the score |
+| `city.py` | Boston Open Data for the neighborhood panel |
+| `upstream.py` | `request_json`: the one path for outbound calls (cache, retry, circuit breaker) |
+| `ratelimit.py` | Per-visitor and site-wide sliding windows |
+| `config.py`, `geo.py` | Settings and source health; distance helpers |
+| `reliability.py`, `neon.py`, `tiktok.py` | Tiger Data train reliability, the Neon catalog, TikTok taste tags |
+
+Tests patch a name in the module that *uses* it: to fake Google in a search test, patch `pipeline.live_candidates`, not `places.live_candidates`. Demo mode is `config.DEMO` everywhere, so one patch switches it.
 
 ## How ranking works
 
@@ -179,7 +199,7 @@ Demo mode needs no keys. Live mode uses whichever keys are set, and any source w
 - Backend on Render, free plan, Oregon. It sleeps when idle, so the first request can take about a minute.
 - Frontend on a Render static site (`boundless-boston-web-5ze8`), with `/api/*` rewritten to the API (POST bodies and query strings pass through). It replaces Vercel.
 - Partly done: deploys from CI through Render deploy hooks; needs the two `RENDER_DEPLOY_HOOK_*` repo secrets set by the repo owner.
-- Tests: 57 backend tests (hours, weather, events, parser, scoring, transit, OSM backup, rate limits) + 9 Playwright demo steps. Large parts of `main.py` (live adapters) are still only tested by hand.
+- Tests: 57 backend tests (hours, weather, events, parser, scoring, transit, OSM backup, rate limits) + 9 Playwright demo steps. Large parts of the live adapters (`places.py`, `mbta.py`, `city.py`) are still only tested by hand.
 
 ### Google Maps terms
 

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 
-import app.main as m
+from app import main, mbta, ratelimit
 from app import reliability as rel
 
 
@@ -56,8 +56,8 @@ def test_without_tiger_nothing_is_attached(monkeypatch):
 
 def test_endpoint_validates_ids_and_reports_no_data(monkeypatch):
     monkeypatch.delenv("TIGER_DATABASE_URL", raising=False)
-    c = TestClient(m.app)
-    m._HITS.clear()
+    c = TestClient(main.app)
+    ratelimit._HITS.clear()
     r = c.get("/api/reliability", params={"route": "Red", "stop": "place-harsq", "direction": 1})
     assert r.status_code == 200 and r.json()["recent"] is None and r.json()["timeline"] is None
     assert c.get("/api/reliability", params={"route": "Red'; drop table x;--", "stop": "place-harsq", "direction": 1}).status_code == 422
@@ -67,7 +67,7 @@ def test_endpoint_validates_ids_and_reports_no_data(monkeypatch):
 def test_last_train_leg_carries_its_station_id():
     t = datetime(2026, 11, 21, 23, 0, tzinfo=timezone.utc)
     legs = (t, t + timedelta(minutes=10))
-    plan = m.round_trip_plan("Red", "Park Street", "Harvard", legs, legs, legs, True, False, t, (5, 5), station_id="place-harsq", return_direction=1)
+    plan = mbta.round_trip_plan("Red", "Park Street", "Harvard", legs, legs, legs, True, False, t, (5, 5), station_id="place-harsq", return_direction=1)
     last = plan["last_return"]
     assert (last["from_stop_id"], last["direction_id"], last["route"]) == ("place-harsq", 1, "Red")
 

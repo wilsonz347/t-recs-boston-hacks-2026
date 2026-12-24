@@ -1,13 +1,13 @@
 from fastapi.testclient import TestClient
 
-import app.main as m
+from app import main, ratelimit
 
 BODY = {"time": "2099-01-01T00:00:00Z", "budget": "$$", "lat": 42.355, "lng": -71.062, "max_walk_min": 20}  # rejected (422) before any upstream call
 
 
 def client():
-    m._HITS.clear()
-    return TestClient(m.app)
+    ratelimit._HITS.clear()
+    return TestClient(main.app)
 
 
 def test_per_visitor_limit_returns_429_with_retry_after():
@@ -29,7 +29,7 @@ def test_site_wide_cap_holds_even_with_spoofed_addresses():
 def test_window_slides(monkeypatch):
     c = client()
     t = [1000.0]
-    monkeypatch.setattr(m.clock, "time", lambda: t[0])
+    monkeypatch.setattr(ratelimit.clock, "time", lambda: t[0])
     for _ in range(30):
         c.post("/api/query", json=BODY, headers={"x-forwarded-for": "9.9.9.9"})
     assert c.post("/api/query", json=BODY, headers={"x-forwarded-for": "9.9.9.9"}).status_code == 429
@@ -46,7 +46,7 @@ def test_rejected_requests_do_not_grow_memory():
     c = client()
     for i in range(120):
         c.post("/api/query", json=BODY, headers={"x-forwarded-for": f"10.1.0.{i}"})
-    before = len(m._HITS)
+    before = len(ratelimit._HITS)
     for i in range(200):
         assert c.post("/api/query", json=BODY, headers={"x-forwarded-for": f"10.2.{i}.1"}).status_code == 429
-    assert len(m._HITS) == before
+    assert len(ratelimit._HITS) == before

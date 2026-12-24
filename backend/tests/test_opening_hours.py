@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from app.main import opening_at
+from app.places import opening_at
 
 # Places API (New) shape: dates are {"year","month","day"} objects; this bar closes after midnight.
 HOURS = {"periods": [{"open": {"day": 6, "hour": 11, "minute": 0, "date": {"year": 2026, "month": 11, "day": 21}},
