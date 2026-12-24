@@ -1,3 +1,14 @@
+"""T-Recs API: FastAPI endpoints and the search pipeline.
+
+A search (POST /api/query) runs make_query: parse the free text, find open venues in budget, check walking and T round
+trips, score, and return the top 8 with the source of every number. Each external source is optional; a failure removes
+that signal instead of failing the search.
+
+Sections, in file order: data sources and settings, request model, demo fixtures, the HTTP gateway (cache, retry,
+circuit breaker), free-text parsing and explanations (Gemini), category matching and scoring, opening hours, walking
+routes (ORS), backup venues (OSM), Google Places, MBTA, Boston open data (CKAN), weather and sports, the search
+pipeline, then startup, rate limiting and endpoints.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -48,6 +59,7 @@ app.add_middleware(
 )
 app.include_router(tiktok_router)
 
+# ---- Data sources and settings: health shown to the UI, circuit-breaker state, cache TTLs, MBTA constants ----
 SOURCES = ["google_places", "mbta", "nws", "boston_ckan", "sports", "ticketmaster", "yelp", "overpass", "routing", "gemini", "census_acs", "gemini_explain", "tiktok"]  # gemini_explain: own breaker, so explain load cannot disable query parsing
 HEALTH: dict[str, dict[str, Any]] = {s: {"source": s, "status": "demo" if DEMO and s in SOURCES[:4] else "disabled", "checked_at": None, "last_success_at": None, "cache_age_s": None, "detail": "Fixture mode" if DEMO and s in SOURCES[:4] else "Not configured"} for s in SOURCES}
 HEALTH["tiktok"].update(status="demo" if DEMO else "disabled", detail="Login Kit personalization only" if DEMO else "TIKTOK_CLIENT_KEY is not configured")
@@ -66,6 +78,7 @@ MBTA_MAX_ROUTE_TRIES = 6  # each route tried costs ~8 MBTA calls; stay well unde
 MIN_STAY = timedelta(hours=1)  # earliest return considered after setting out
 
 def mbta_line(route_id: str) -> dict[str, str]:
+    """Display info for an MBTA route ID: the name riders use, the official line color, and a mode used to rank routes (subway first)."""
     if route_id in MBTA_LINES:
         (name, color), mode = MBTA_LINES[route_id], "subway"
     elif route_id in SILVER_LINES:
@@ -90,7 +103,9 @@ def mbta_service_end(t: datetime) -> datetime:
 CKAN_RESOURCES: dict[str, dict[str, Any]] = {}
 CKAN_RESOLVED_AT = 0.0
 
+# ---- Request model: everything is validated here, at the trust boundary ----
 class QueryInput(BaseModel):
+    """The search request. extra="forbid" rejects unknown fields and every value is bounded, so the pipeline can trust it."""
     model_config = ConfigDict(extra="forbid")
     free_text: str | None = Field(default=None, max_length=300)
     time: datetime
@@ -115,6 +130,7 @@ class QueryInput(BaseModel):
     @field_validator("time")
     @classmethod
     def within_day(cls, v: datetime) -> datetime:
+        """Only the next 24 hours: MBTA schedules and NWS hourly forecasts don't reach further. A timezone is required to compare with train times."""
         if v.tzinfo is None: raise ValueError("time must include a timezone")
         now = datetime.now(timezone.utc)
         if not now <= v.astimezone(timezone.utc) <= now + timedelta(hours=24): raise ValueError("time must be within the next 24 hours")
@@ -122,6 +138,7 @@ class QueryInput(BaseModel):
     @field_validator("preference_tags")
     @classmethod
     def clean_preference_tags(cls, v: list[str]) -> list[str]:
+        """Lowercase slugs, deduplicated and capped, because the tags come from the client (TikTok taste chips)."""
         out: list[str] = []
         seen: set[str] = set()
         for raw in v[:12]:
@@ -131,6 +148,7 @@ class QueryInput(BaseModel):
                 out.append(tag)
         return out
 
+# ---- Demo fixtures (APP_MODE=demo): labeled sample data, so the app runs with no keys ----
 FIXTURES = [
  {"id":"demo-tatte","name":"Tatte Bakery & Cafe","lat":42.3548,"lng":-71.0601,"address":"1 Boston Wharf Rd, Boston","categories":["cafe","bakery"],"price_level":2,"rating":4.4,"review_count":820,"open_hours":{"status_at_requested_time":"open"},"indoor_outdoor":"indoor","walk_min":8,"source_refs":[{"source":"google_places","external_id":"demo-tatte"}],"attributions":[{"source":"google_places","text":"Demo venue data · Google Places attribution required in live mode","translate_no":True}],"momentum_delta":7},
  {"id":"demo-tatte-2","name":"Thinking Cup","lat":42.3552,"lng":-71.0620,"address":"236 Hanover St, Boston","categories":["cafe","dessert"],"price_level":2,"rating":4.3,"review_count":410,"open_hours":{"status_at_requested_time":"open"},"indoor_outdoor":"indoor","walk_min":12,"source_refs":[{"source":"google_places","external_id":"demo-thinking-cup"}],"attributions":[{"source":"google_places","text":"Demo venue data · Google Places attribution required in live mode","translate_no":True}],"momentum_delta":4},
@@ -151,8 +169,12 @@ DEMO_TRANSIT = {
 }
 
 
-def now_iso() -> str: return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+# ---- Response envelope, cache and the HTTP gateway (every outbound call goes through request_json) ----
+def now_iso() -> str:
+    """Current UTC time as ISO 8601 ending in Z, the format of every timestamp in a response."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 def source_use(source: str, status: str | None = None) -> dict[str, Any]:
+    """How one source was used in a response: its health status, data age, and the attribution its terms require."""
     h = HEALTH[source]
     attributions = {
         "google_places": [{"source": source, "text": "Google Maps", "url": "https://maps.google.com", "required_logo": "Google Maps", "translate_no": True}],
@@ -166,9 +188,12 @@ def source_use(source: str, status: str | None = None) -> dict[str, Any]:
     }
     return {"source": source, "status": status or h["status"], "observed_at": h["last_success_at"], "cache_age_s": h["cache_age_s"], "attribution": attributions.get(source, [])}
 def envelope(data: dict[str, Any], used: list[str]) -> dict[str, Any]:
+    """Every response carries the sources it used and when it was generated, so the UI can show where each number came from."""
     return {**data, "sources_used": [source_use(s) for s in used], "generated_at": now_iso()}
 
 def cache_get(source: str, params: dict[str, Any]) -> Any | None:
+    """A cached payload for (source, params) if younger than that source's TTL, else None. The key is a SHA-256 of the sorted
+    params, so equal requests share an entry; SQLite keeps the cache across restarts."""
     key = hashlib.sha256(json.dumps(params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with sqlite3.connect(DB_PATH) as db:
         row = db.execute("SELECT payload,fetched FROM cache WHERE source=? AND key=?", (source,key)).fetchone()
@@ -179,11 +204,14 @@ def cache_get(source: str, params: dict[str, Any]) -> Any | None:
     return json.loads(row[0])
 
 def cache_put(source: str, params: dict[str, Any], payload: Any) -> None:
+    """Stores a payload with its fetch time; INSERT OR REPLACE keeps one row per key."""
     key = hashlib.sha256(json.dumps(params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with sqlite3.connect(DB_PATH) as db:
         db.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?,?)", (source,key,json.dumps(payload),clock.time()))
 
 def normalized_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Rounds top-level lat/lng keys to 4 decimals (about 11 m). request_json nests the query params under "params",
+    so its cache keys are not rounded today."""
     result = dict(params)
     for k in ("lat", "lng"):
         if k in result: result[k] = round(float(result[k]), 4)
@@ -204,7 +232,10 @@ def upstream_reason(response: httpx.Response) -> str:
 async def request_json(source: str, url: str, params: dict[str, Any] | None = None,
                        headers: dict[str, str] | None = None, method: str = "GET",
                        json_body: dict[str, Any] | None = None, timeout: float = 4.0) -> Any | None:
-    """One outbound HTTP path with bounded retries, cache, and per-source breaker."""
+    """One outbound HTTP path with bounded retries, cache, and per-source breaker.
+    Order: demo mode, open circuit (serve cache), fresh cache, then the call. One retry with jitter on 429, 5xx, a
+    network error or an unparseable body. Three failures in a row open the circuit for 60 s; after that, one half-open probe at a time.
+    Google, Gemini and ORS responses are never cached (Places terms, user text, echoed coordinates)."""
     if DEMO:
         return None
     params = params or {}
@@ -266,10 +297,14 @@ async def request_json(source: str, url: str, params: dict[str, Any] | None = No
     return cache_get(source, cache_key) if cache_allowed else None
 
 def haversine(a: float,b: float,c: float,d: float) -> float:
+    """Great-circle distance in meters between (lat a, lng b) and (lat c, lng d)."""
     r=6371000; p1,p2=math.radians(a),math.radians(c); dp=math.radians(c-a); dl=math.radians(d-b)
     x=math.sin(dp/2)**2+math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
     return 2*r*math.asin(math.sqrt(x))
+# ---- Free-text search: keyword rules, with Gemini when configured ----
 def parse_free_text(text: str | None) -> dict[str, Any]:
+    """Keyword rules for the search box: budget, walking limit and the first matching category. Used when Gemini is not
+    configured or fails, so search always works."""
     if not text: return {}
     s=text.lower(); out={}
     if any(x in s for x in ("cheap","inexpensive","budget")): out["budget"]="$"
@@ -416,6 +451,7 @@ class ExplainInput(BaseModel):
     nearby_events: int | None = Field(default=None, ge=0)
 
 def local_clock(iso: str) -> str:
+    """'12:47 AM' in Boston time, for card text."""
     t = datetime.fromisoformat(iso).astimezone(ZoneInfo("America/New_York"))
     return t.strftime("%I:%M %p").lstrip("0")
 
@@ -433,6 +469,8 @@ def transit_summary(reach: dict[str, Any]) -> str | None:
     return text
 
 def explanation_facts(rec: dict[str, Any]) -> dict[str, Any]:
+    """The only facts the "Why this?" sentence may use, cut to ExplainInput's bounds. The frontend sends them back to
+    /api/explain, so the server keeps no state between a search and its explanations."""
     v, comps = rec["venue"], rec["score"]["components"]
     weather = comps["weather"]["raw"]
     return {"id": v["id"], "name": v["name"][:120], "categories": [str(c)[:40] for c in v.get("categories", [])[:3]], "rating": v.get("rating"),
@@ -465,7 +503,10 @@ async def gemini_explanation(facts: dict[str, Any]) -> str | None:
         return None
     return why if grounded(why, facts) else None
 
+# ---- Category matching and scoring ----
 def matches_category(venue: dict[str, Any], wanted: str | None) -> bool:
+    """Whether a venue fits the requested category. Loose on purpose: Google and OSM label the same place differently, so
+    related tags count and, for cuisines, so does the name."""
     if not wanted:
         return True
     categories=[str(c).casefold() for c in venue.get("categories", [])]
@@ -504,6 +545,9 @@ def taste_score(categories: list[str] | None, preference_tags: list[str] | None)
     return {"value": min(1.0, max(0.0, value)), "raw": {"preference_tags": sorted(prefs), "categories": sorted(cats), "intersection": sorted(inter)}, "sources": ["tiktok", "saved_places"], "missing_reason": None}
 
 def score_venue(v: dict[str,Any], median: float, weather: dict[str,Any], reach: dict[str, Any], preference_tags: list[str] | None = None) -> dict[str,Any]:
+    """Weighted score in [0, 1] from six components; weights live in scoring/weights.yaml.
+    Quality is a Bayesian average: the rating is pulled toward the median by m prior reviews, so 5.0 from 3 reviews doesn't
+    beat 4.6 from 2,000. Each component keeps its raw inputs so the card can show the breakdown."""
     cfg=SCORING
     delta=v.get("momentum_delta"); momentum=min(1,max(0,delta or 0)/10)
     momentum_meta=v.get("momentum_meta") or {"method":"demo_fixture","label":"demo"}
@@ -542,7 +586,10 @@ def reach_for(walk_min: int | None, trip_limit: int, plan: dict[str, Any], trave
                 "outbound": None, "return": None, "last_return": None, "total_min": walk_min, "label": "Within walking range"}
     return None
 
+# ---- Opening hours (Google Places format) ----
 def _period_datetime(point: dict[str, Any], zone: ZoneInfo, reference: datetime) -> datetime | None:
+    """One Google opening-hours point as a datetime: a dated point (Places API New) or a weekday point placed in the
+    week of reference."""
     if not point:
         return None
     day = point.get("date")
@@ -564,6 +611,8 @@ def _period_datetime(point: dict[str, Any], zone: ZoneInfo, reference: datetime)
     return None
 
 def opening_at(hours: dict[str, Any] | None, requested: datetime, timezone_id: str | None) -> str:
+    """'open', 'closed' or 'unknown' for Google opening hours at the requested time. Handles hours past midnight, and keeps
+    'unknown' apart from 'closed' so missing data never hides a venue as closed."""
     if not hours:
         return "unknown"
     try:
@@ -614,6 +663,7 @@ def opening_at(hours: dict[str, Any] | None, requested: datetime, timezone_id: s
     parsed_any = any(p.get("open", {}).get("date") or "day" in p.get("open", {}) for p in periods)
     return "closed" if parsed_any else "unknown"
 
+# ---- Walking routes (OpenRouteService) ----
 ORS_MATRIX_URL = "https://api.openrouteservice.org/v2/matrix/foot-walking"
 
 async def routed_walk_minutes(lat: float, lng: float, venues: list[dict[str, Any]]) -> list[int | None] | None:
@@ -645,9 +695,11 @@ def routable(venue: dict[str, Any]) -> bool:
     return bool(refs) and not any(r.get("source") == "google_places" for r in refs)
 
 def walk_estimate_minutes(lat1: float, lng1: float, lat2: float, lng2: float) -> int:
+    """Walking minutes from straight-line distance, for venues that can't be routed."""
     # Conservative street-grid multiplier over straight-line distance; always disclosed as an estimate.
     return max(1, math.ceil(haversine(lat1, lng1, lat2, lng2) * 1.3 / 78.0))
 
+# ---- Backup venues (bundled OpenStreetMap snapshot) ----
 OSM_SNAPSHOT = ROOT / "backend" / "data" / "osm_venues.json"  # refreshed by scripts/refresh_osm_snapshot.py
 OSM_DAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
 
@@ -684,6 +736,7 @@ def parse_osm_hours(spec: str | None) -> dict[int, list[tuple[int, int]]] | None
     return week
 
 def osm_open_at(spec: str | None, when: datetime) -> str:
+    """'open', 'closed' or 'unknown' for an OSM opening_hours string; yesterday's spans count too (bars open past midnight)."""
     week = parse_osm_hours(spec)
     if week is None:
         return "unknown"
@@ -725,6 +778,8 @@ def osm_candidates(q: QueryInput, category: str | None = None, limit: int = 20) 
 
 def normalize_osm_candidates(q: QueryInput, venues: list[dict[str, Any]], category: str | None = None,
                              limit: int = 20) -> list[dict[str, Any]]:
+    """OSM places (snapshot or Neon catalog) in the same shape as Google venues: nearest first, within 5 km, open at the
+    requested time and in the category. Price and rating are None because OSM has neither; the card says so."""
     near = sorted(((haversine(q.lat, q.lng, v["lat"], v["lng"]), v) for v in venues), key=lambda x: x[0])
     out = []
     for distance, v in near:
@@ -750,10 +805,13 @@ def normalize_osm_candidates(q: QueryInput, venues: list[dict[str, Any]], catego
                     "momentum_delta": None, "momentum_meta": {"method": "unavailable", "label": None, "missing_reason": "no_velocity_data"}})
     return out
 
+# ---- Google Places ----
 # Words Google Text Search understands better than our category ids.
 PLACES_TEXT_QUERY = {"noodles": "ramen noodles", "bbq": "barbecue", "hamburger": "burgers", "steak": "steakhouse", "night_club": "night club"}
 
 async def live_candidates(q: QueryInput, category: str | None = None) -> tuple[list[dict[str,Any]],bool]:
+    """Venues from Google Places (fixtures in demo mode), converted to the app's venue shape so nothing downstream sees
+    Google's format. A category other than restaurant uses Text Search; otherwise Nearby Search. The bool is always False."""
     key=os.getenv("GOOGLE_MAPS_API_KEY")
     if DEMO: return [dict(v) for v in FIXTURES], False
     if not key:
@@ -800,10 +858,14 @@ async def live_candidates(q: QueryInput, category: str | None = None) -> tuple[l
         HEALTH["google_places"].update(status="disabled",detail="Google Places unavailable")
         return [], False
 
+# ---- MBTA: stops, schedules, round trips and transfers ----
 def _resource_trip_id(resource: dict[str, Any]) -> str | None:
+    """The trip ID of a schedule or prediction row: the key that joins rows from two stops into one train."""
     return (resource.get("relationships", {}).get("trip", {}).get("data") or {}).get("id")
 
 def _event_time(schedule: dict[str, Any], event: str = "departure") -> datetime | None:
+    """Departure (or arrival) time of a schedule row, falling back to the other: a first stop has no arrival time and a
+    last stop no departure time."""
     attrs=schedule.get("attributes",{})
     raw = (attrs.get("arrival_time") or attrs.get("departure_time")) if event=="arrival" else (attrs.get("departure_time") or attrs.get("arrival_time"))
     if not raw:
@@ -827,6 +889,7 @@ async def mbta_all_stops() -> list[dict[str, Any]] | None:
         return await _refresh_mbta_stops()
 
 async def _refresh_mbta_stops() -> list[dict[str, Any]] | None:
+    """Downloads every stop; on failure, backs off and keeps serving the previous list."""
     headers = {"x-api-key": os.environ["MBTA_API_KEY"]} if os.getenv("MBTA_API_KEY") else None
     data = await request_json("mbta", f"{MBTA_BASE}/stops", {"filter[location_type]": "0,1", "fields[stop]": "name,latitude,longitude,location_type"},
                               headers=headers, timeout=15.0)
@@ -841,6 +904,7 @@ async def _refresh_mbta_stops() -> list[dict[str, Any]] | None:
     return stops
 
 async def mbta_nearby_stops(lat: float, lng: float, radius_m: int = 1200) -> list[dict[str, Any]]:
+    """Stops within radius_m, found locally from the cached list: the 3 nearest stations and the 2 nearest other stops."""
     stops = await mbta_all_stops()
     if not stops:
         return []
@@ -850,11 +914,14 @@ async def mbta_nearby_stops(lat: float, lng: float, radius_m: int = 1200) -> lis
     return [s for s in near if s["station"]][:3] + [s for s in near if not s["station"]][:2]
 
 async def mbta_routes_at(stop_id: str) -> set[str]:
+    """Route IDs that serve a stop."""
     headers={"x-api-key":os.environ["MBTA_API_KEY"]} if os.getenv("MBTA_API_KEY") else None
     data = await request_json("mbta", f"{MBTA_BASE}/routes", {"filter[stop]": stop_id, "page[limit]": 100}, headers=headers)
     return {r["id"] for r in (data or {}).get("data", [])}
 
 async def mbta_schedules(stop_id: str, route_id: str, direction: int, start: datetime, end: datetime) -> list[dict[str, Any]]:
+    """Scheduled times at one stop for one route and direction between start and end. The API filters by service date,
+    so the window is split into MBTA service days (03:00 to 02:59) and the days are fetched concurrently."""
     zone = ZoneInfo("America/New_York")
     local_start, local_end = start.astimezone(zone), end.astimezone(zone)
     # MBTA service days run through 02:59; post-midnight trips belong to the prior service date.
@@ -885,6 +952,7 @@ async def mbta_schedules(stop_id: str, route_id: str, direction: int, start: dat
     return [row for page in pages for row in page]
 
 async def mbta_predictions(stop_id: str, route_id: str, direction: int) -> set[str]:
+    """Trip IDs with a live prediction at a stop; used to label the outbound train live rather than only scheduled."""
     params = {"filter[stop]": stop_id, "filter[route]": route_id, "filter[direction_id]": direction,
               "sort": "arrival_time", "page[limit]": 20}
     headers={"x-api-key":os.environ["MBTA_API_KEY"]} if os.getenv("MBTA_API_KEY") else None
@@ -897,6 +965,7 @@ async def mbta_predictions(stop_id: str, route_id: str, direction: int) -> set[s
     return trips
 
 async def mbta_route_alerts(stop_id: str, route_id: str, at: datetime) -> list[dict[str, Any]]:
+    """MBTA alerts that affect boarding a route at a stop at that time."""
     # Only alerts active at the trip time: an upcoming weekend suspension must not block tonight's trains.
     params={"filter[stop]":stop_id,"filter[route]":route_id,"filter[activity]":"BOARD","filter[datetime]":at.replace(microsecond=0).isoformat(),"page[limit]":50}
     headers={"x-api-key":os.environ["MBTA_API_KEY"]} if os.getenv("MBTA_API_KEY") else None
@@ -926,6 +995,7 @@ TRANSFER_MIN = timedelta(minutes=3)  # time to change platforms
 BLOCKING_EFFECTS = {"NO_SERVICE", "SUSPENSION"}
 
 async def route_blocked(route_id: str, stop_ids: tuple[str, ...], at: datetime) -> bool:
+    """True if an alert stops the route (no service or a suspension) at any of the stops at that time."""
     alerts = await asyncio.gather(*(mbta_route_alerts(sid, route_id, at) for sid in stop_ids))
     return any(a.get("attributes", {}).get("effect") in BLOCKING_EFFECTS for group in alerts for a in group)
 
@@ -994,6 +1064,7 @@ async def transfer_round_trip(q: QueryInput, venue: dict[str, Any], origin_stops
 NO_TRANSIT = {"reachable": False, "reach_value": 0.5, "method": "walking_fallback", "outbound": None, "return": None}
 
 def demo_round_trip(q: QueryInput, venue: dict[str, Any]) -> dict[str, Any]:
+    """A demo-mode round trip from DEMO_TRANSIT, with the same rules (MIN_STAY, last train) and shape as a live plan."""
     trip = DEMO_TRANSIT.get(venue["id"])
     if not trip:
         return {**NO_TRANSIT, "label": "Demo transit fixtures; walking estimate used"}
@@ -1010,6 +1081,11 @@ def demo_round_trip(q: QueryInput, venue: dict[str, Any]) -> dict[str, Any]:
                            "Demo transit fixture: scheduled round trip")
 
 async def assess_mbta_round_trip(q: QueryInput, venue: dict[str, Any], origin_stops: list[dict[str, Any]]) -> dict[str, Any]:
+    """A T round trip to the venue and back the same night, or a NO_TRANSIT plan.
+    One attempt per route serving both ends, at its closest stop pair: subway first, then by distance, at most
+    MBTA_MAX_ROUTE_TRIES. An outbound train is a trip
+    ID that leaves the origin stop and later arrives at the venue's stop; the return uses the opposite direction, leaves at
+    least MIN_STAY after setting out, and runs before the service day ends. If no single line works, one transfer is tried."""
     if DEMO:
         return demo_round_trip(q, venue)
     if not origin_stops:
@@ -1077,11 +1153,16 @@ async def assess_mbta_round_trip(q: QueryInput, venue: dict[str, Any], origin_st
     plan = await transfer_round_trip(q, venue, origin_stops, venue_stops, routes_by_stop, depart, return_after, return_before, last_of_night)
     return plan or {**NO_TRANSIT, "label": "No matching scheduled round trip; walking fallback"}
 
+# ---- Boston open data (CKAN): 311 requests and business licenses ----
 def _field_name(fields: list[dict[str, Any]], aliases: tuple[str, ...]) -> str | None:
+    """The dataset's real column name for the first alias present (case-insensitive); Boston renames columns between years."""
     names = {str(f.get("id", "")).casefold(): str(f.get("id", "")) for f in fields}
     return next((names[a.casefold()] for a in aliases if a.casefold() in names), None)
 
 async def resolve_ckan_resources(force: bool = False) -> dict[str, dict[str, Any]]:
+    """Finds the current 311 and business-license datasets on Boston's open data portal and maps their columns.
+    Looked up from package metadata because resource IDs change; cached for a day once resolved, retried on each call
+    while nothing resolves."""
     global CKAN_RESOLVED_AT
     if DEMO:
         return {}
@@ -1138,6 +1219,7 @@ async def resolve_ckan_resources(force: bool = False) -> dict[str, dict[str, Any
     return CKAN_RESOURCES
 
 def _parse_city_date(value: Any) -> datetime | None:
+    """A UTC datetime from the date formats Boston's datasets use, or None."""
     if value is None:
         return None
     raw = str(value).strip()
@@ -1150,6 +1232,8 @@ def _parse_city_date(value: Any) -> datetime | None:
     return None
 
 async def ckan_records(role: str, start: datetime, limit: int = 10000) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
+    """Rows of one resolved dataset, newest first: 311 pages back until it passes start (at most 10 pages), licenses take
+    one page. meta['sampled'] says whether the window was cut short."""
     resources = await resolve_ckan_resources()
     meta = resources.get(role)
     if not meta:
@@ -1183,6 +1267,8 @@ async def ckan_records(role: str, start: datetime, limit: int = 10000) -> tuple[
     return meta, collected
 
 async def live_neighborhood(lat: float, lng: float, radius_m: int) -> dict[str, Any]:
+    """Neighborhood panel: top 311 request types within radius_m over 90 days, the 30 newest business licenses within
+    radius_m (unfiltered if the dataset has no coordinates), plus the 311 contact."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=90)
     meta311, rows311 = await ckan_records("311", cutoff)
     meta_licenses, rows_licenses = await ckan_records("licenses", cutoff, limit=3000)
@@ -1246,6 +1332,7 @@ async def live_neighborhood(lat: float, lng: float, radius_m: int) -> dict[str, 
                                "business_licenses": "available" if licenses is not None else "unavailable"},
             "city_contacts": contact}
 
+# ---- Weather (National Weather Service) and sports ----
 NWS_BASE = "https://api.weather.gov"
 # NWS requires an identifying User-Agent; the repo URL is the contact.
 NWS_HEADERS = {"User-Agent": "BoundlessBostonNavigator (https://github.com/paruchurisid/Boundless-Boston)", "Accept": "application/geo+json"}
@@ -1324,6 +1411,8 @@ def games_around(games: list[dict[str, Any]] | None, when: datetime) -> list[dic
     return [g for g in games if timedelta(hours=-3) <= g["start"] - when <= timedelta(hours=3)]
 
 async def forecast_for_query(q: QueryInput) -> dict[str, Any]:
+    """Temperature and rain chance at the requested hour (fixture in demo mode), with the UI's weather override applied.
+    NWS takes two calls: /points gives the hourly forecast URL for that grid cell."""
     if DEMO:
         result = {"temperature_f": 55.0, "precipitation_chance_pct": 0, "source": "demo_fixture"}
     else:
@@ -1344,7 +1433,13 @@ async def forecast_for_query(q: QueryInput) -> dict[str, Any]:
         result["override"] = "cold"
     return result
 
+# ---- The search pipeline ----
 async def make_query(q: QueryInput) -> dict[str,Any]:
+    """The search pipeline behind /api/query and /api/recommendations.
+    Parse the text (Gemini or rules); get candidates (Neon catalog, else Google Places, else the OSM snapshot); route walks
+    (ORS, non-Google venues only); fetch weather and games concurrently; keep places open, in budget and in the category;
+    check T round trips for far venues (5 at a time in live mode); keep what fits the trip limit; score; return the top 8 with train
+    reliability. A source that fails removes its signal instead of failing the search."""
     parsed=await parse_query_text(q.free_text)
     budget=parsed.get("budget",q.budget); walk=parsed.get("max_walk_min",q.max_walk_min)
     places = []
@@ -1426,8 +1521,10 @@ async def make_query(q: QueryInput) -> dict[str,Any]:
     payload["storage"] = await persist_recommendation_run(q.model_dump(mode="json"), payload)
     return payload
 
+# ---- Startup, rate limiting and endpoints ----
 @app.on_event("startup")
 async def discover_boston_resources() -> None:
+    """Startup: the TikTok session table, the CKAN datasets (live mode), and the train recorder when RUN_RECORDER=1."""
     init_session_db()
     # Resolve CKAN resource IDs from package metadata; never pin deployment-specific IDs.
     if not DEMO:
@@ -1441,18 +1538,22 @@ async def discover_boston_resources() -> None:
             task.add_done_callback(_recorder_done)
 
 def _recorder_done(task: asyncio.Task) -> None:
+    """Logs why the recorder stopped and drops its task reference."""
     _BACKGROUND.discard(task)
     if not task.cancelled() and task.exception():
         print(f"train recorder stopped: {type(task.exception()).__name__}", flush=True)
 _BACKGROUND: set[asyncio.Task] = set()  # keeps the recorder task referenced so it is not garbage-collected
 
 @app.get("/api/health")
-def health() -> dict[str,Any]: return {"status":"ok", "neon": neon_status(), "tiger": reliability.status()}
+def health() -> dict[str,Any]:
+    """Liveness check, with the Neon and Tiger database status."""
+    return {"status":"ok", "neon": neon_status(), "tiger": reliability.status()}
 # Per-visitor and site-wide sliding windows (requests per 60 s) on the endpoints that spend Google/Gemini/ORS/MBTA quota.
 RATE_LIMITS = {"/api/query": (30, 120), "/api/recommendations": (30, 120), "/api/explain": (30, 120), "/api/reliability": (30, 120)}
 _HITS: dict[tuple[str, str], deque[float]] = {}
 
 def client_key(request: Request) -> str:
+    """The visitor's IP: the per-visitor rate-limit key."""
     # shortcut: trusts the left-most X-Forwarded-For (set by Render's proxies), which a client can spoof to dodge the
     # per-visitor limit; the site-wide cap still bounds total spend. Upgrade if Render exposes a verified client-IP header.
     forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
@@ -1460,6 +1561,8 @@ def client_key(request: Request) -> str:
 
 @app.middleware("http")
 async def rate_limit(request: Request, call_next):
+    """Sliding-window rate limit per visitor and site-wide on the endpoints that spend API quota. Each key keeps a deque
+    of request times from the last 60 s; old ones are popped from the left, so a request costs amortized O(1)."""
     limits = RATE_LIMITS.get(request.url.path)
     if limits and request.method != "OPTIONS":  # CORS preflights don't spend quota
         now, path = clock.time(), request.url.path
@@ -1482,23 +1585,32 @@ async def rate_limit(request: Request, call_next):
     return await call_next(request)
 
 @app.post("/api/query")
-async def query(q: QueryInput) -> dict[str,Any]: return await make_query(q)
+async def query(q: QueryInput) -> dict[str,Any]:
+    """Search (JSON body, validated against QueryInput before this runs)."""
+    return await make_query(q)
 @app.post("/api/explain")
 async def explain(f: ExplainInput) -> dict[str,Any]:
+    """One card's "Why this?" sentence, or explanation=None so the UI keeps its template text."""
     why=await gemini_explanation(f.model_dump())
     return envelope({"id":f.id,"explanation":why,"source":"gemini" if why else "unavailable"},["gemini_explain"])
 @app.get("/api/recommendations")
 async def recommendations(time: datetime, budget: Literal["$","$$","$$$"], lat: float, lng: float, max_walk_min: int=Query(ge=1,le=120), travel: Literal["walk","walk_t"]="walk_t", free_text: str|None=None, weather_override: Literal["clear","rain","cold"]|None=None, preference_tags: list[str]|None=Query(default=None)) -> dict[str,Any]:
+    """The same search as POST /api/query, with query parameters."""
     return await make_query(QueryInput(time=time,budget=budget,lat=lat,lng=lng,max_walk_min=max_walk_min,travel=travel,free_text=free_text,weather_override=weather_override,preference_tags=preference_tags or []))
 @app.get("/api/neighborhood")
 async def neighborhood(lat:float=Query(ge=-90,le=90),lng:float=Query(ge=-180,le=180),radius_m:int=Query(ge=50,le=5000)) -> dict[str,Any]:
+    """311 and business-license summary around a point (fixture in demo mode)."""
     if not DEMO:
         result=await live_neighborhood(lat,lng,radius_m)
         return envelope(result,["boston_ckan"])
     return envelope({"center":{"lat":lat,"lng":lng},"radius_m":radius_m,"311":{"period_start":(datetime.now(timezone.utc)-timedelta(days=90)).date().isoformat(),"period_end":datetime.now(timezone.utc).date().isoformat(),"top_categories":[{"category":"Street cleaning","count":42},{"category":"Pothole","count":28},{"category":"Sidewalk repair","count":19}]},"business_licenses":[{"name":"Newbury Street Cafe","issued_at":(datetime.now(timezone.utc)-timedelta(days=12)).date().isoformat(),"lat":42.351,"lng":-71.071,"source_ref":"demo-license-001"}],"city_contacts":[{"name":"311 Boston","service":"City services and non-emergency requests","phone":"311","url":"https://www.boston.gov/departments/boston-311","distance_m":0,"source_ref":"demo-contact-311"}]},["boston_ckan"])
 @app.get("/api/reliability")
 async def train_reliability(route: str=Query(pattern=r"^[A-Za-z0-9-]{1,40}$"), stop: str=Query(pattern=r"^[A-Za-z0-9-]{1,40}$"), direction: int=Query(ge=0,le=1), hours: int=Query(reliability.WINDOW_H,ge=1,le=24)) -> dict[str,Any]:
+    """Delay history for one line at one station: 15-minute buckets over the last hours, plus the card average when
+    hours is 12. Route and stop are pattern-checked client input."""
     stats=(await reliability.recent([(route,stop,direction)])).get((route,stop,direction)) if hours==reliability.WINDOW_H else None
     return envelope({"route":route,"stop":stop,"direction":direction,"hours":hours,"min_trains":reliability.MIN_TRAINS,"recent":stats,"timeline":await reliability.timeline(route,stop,hours)},[])
 @app.get("/api/sources/health")
-def source_health() -> dict[str,Any]: return envelope({"sources":[HEALTH[s] for s in SOURCES]},[])
+def source_health() -> dict[str,Any]:
+    """Health of every data source: live, cached, demo, disabled or open-circuit."""
+    return envelope({"sources":[HEALTH[s] for s in SOURCES]},[])
